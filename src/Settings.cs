@@ -5,11 +5,14 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 
+enum Look { Glow, SmoothWave, Lines, Blocks, Radio }
+
 class Settings
 {
     static readonly string FilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.txt");
 
-    public bool Enabled = true, MatchCover = true;
+    public bool Enabled = true, MatchCover = true, MoveColors = true;
+    public Look Look = Look.Glow;
     public int ColorCount = Palette.Max;
     public readonly Color[] Custom =
     {
@@ -38,6 +41,7 @@ class Settings
         return new[]
         {
             "enabled=" + Enabled, "matchcover=" + MatchCover,
+            "look=" + Look, "movecolors=" + MoveColors,
             "colorcount=" + ColorCount,
             "colors=" + string.Join(";", Custom.Select(c => c.ToArgb().ToString("X8"))),
             "brightness=" + Brightness, "thickness=" + Thickness,
@@ -54,10 +58,18 @@ class Settings
             string value = pair[1];
             int n;
             bool number = int.TryParse(value, out n);
+            bool flag;
+            Look look;
             switch (pair[0])
             {
                 case "enabled": s.Enabled = value != "False"; break;
                 case "matchcover": s.MatchCover = value != "False"; break;
+                case "look":
+                    if (Enum.TryParse(value, true, out look) && Enum.IsDefined(typeof(Look), look)) s.Look = look;
+                    break;
+                case "movecolors":
+                    if (bool.TryParse(value, out flag)) s.MoveColors = flag;
+                    break;
                 case "colorcount": if (number) s.ColorCount = Math.Max(1, Math.Min(Palette.Max, n)); break;
                 case "colors":
                     var hex = value.Split(';');

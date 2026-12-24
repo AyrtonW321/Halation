@@ -13,6 +13,10 @@ class Program : ApplicationContext
     readonly System.Windows.Forms.Timer frame = new System.Windows.Forms.Timer { Interval = 30 };
     readonly System.Windows.Forms.Timer save = new System.Windows.Forms.Timer { Interval = 500 };
     readonly SpotifyAudio audio = new SpotifyAudio();
+    readonly ColorMover colorMover = new ColorMover();
+    readonly int[] lut = new int[ColorWheel.LutSize];
+    readonly float[] bands = new float[BeatDetector.BandCount];
+    readonly float[] wave = new float[BeatDetector.WaveCount];
     readonly List<Strip> strips = new List<Strip>();
     readonly Settings settings = Settings.Load();
     readonly NowPlaying nowPlaying;
@@ -20,9 +24,10 @@ class Program : ApplicationContext
     Dashboard dashboard; // null while closed
     Track track;         // null while Spotify is not playing
     Color[] painted = new Color[0];
+    Look paintedLook;
     bool locked, stale = true;
-    int shownAlpha;
-    float fade;
+    int shownAlpha = -1, lastTick;
+    float fade, previewPhase;
 
     [STAThread]
     static int Main(string[] args)
@@ -107,7 +112,11 @@ class Program : ApplicationContext
         track = now;
         if (dashboard != null) dashboard.ShowTrack(now);
         if (old != null && old.Cover != null) old.Cover.Dispose();
-        if (now == null) audio.Dispose();
+        if (now == null)
+        {
+            audio.Dispose();
+            colorMover.Sync(audio.Beats);
+        }
         // On pause the glow keeps its colors while it fades out.
         if ((now != null || dashboard != null) && !Colors.SequenceEqual(painted)) stale = true;
         Wake();
@@ -151,51 +160,94 @@ class Program : ApplicationContext
 
     void Tick()
     {
-        // New colors: fade to dark, repaint once, fade back in.
-        fade = Active && !stale ? Math.Min(1, fade + 0.08f) : Math.Max(0, fade - 0.12f);
-        if (fade == 0)
+        int now = Environment.TickCount;
+        float dt = lastTick == 0 ? 0.03f : Math.Max(0.005f, Math.Min(0.1f, (now - lastTick) / 1000f));
+        lastTick = now;
+
+        // New colors or look: fade to dark, repaint once, fade back in.
+        fade = Active && !stale ? Math.Min(1f, fade + 0.08f) : Math.Max(0f, fade - 0.12f);
+        if (fade == 0f)
         {
             if (!Active) { Rest(); return; }
             Rebuild();
             stale = false;
         }
+
         float pulse = track != null ? audio.Read() : 0.6f;
-        // Steps of 4 let small changes skip the screen update.
-        int alpha = (int)(2.55f * settings.Brightness * fade * (0.3f + 0.7f * pulse)) & ~3;
-        if (alpha == shownAlpha) return;
-        shownAlpha = alpha;
-        foreach (var strip in strips) strip.SetOpacity(alpha);
+        bool colorsMoved = track != null && colorMover.Update(audio.Beats, dt, settings.MoveColors, painted.Length);
+        if (colorsMoved) ColorWheel.BuildLut(painted, colorMover.Shift, lut);
+
+        if (paintedLook == Look.Glow)
+        {
+            // Steps of 4 let small changes skip the screen update.
+            int alpha = (int)(2.55f * settings.Brightness * fade * (0.3f + 0.7f * pulse)) & ~3;
+            if (colorsMoved)
+            {
+                shownAlpha = alpha;
+                foreach (var strip in strips) strip.PaintGlow(lut, alpha);
+            }
+            else if (alpha != shownAlpha)
+            {
+                shownAlpha = alpha;
+                foreach (var strip in strips) strip.SetOpacity(alpha);
+            }
+            return;
+        }
+
+        if (track != null) audio.FillVisuals(paintedLook, bands, wave);
+        else if (dashboard != null)
+        {
+            previewPhase += dt;
+            BeatDetector.FillPreview(previewPhase, paintedLook, bands, wave);
+        }
+        else audio.FillVisuals(paintedLook, bands, wave);
+
+        int waveAlpha = (int)(2.55f * settings.Brightness * fade);
+        if (waveAlpha > 255) waveAlpha = 255;
+        shownAlpha = waveAlpha;
+        foreach (var strip in strips) strip.UpdateWave(lut, bands, wave, colorsMoved, waveAlpha);
     }
 
     void Rest()
     {
         frame.Stop();
+        lastTick = 0;
         audio.Dispose();
-        foreach (var strip in strips) strip.DestroyHandle();
+        colorMover.Sync(audio.Beats);
+        foreach (var strip in strips) strip.Dispose();
         strips.Clear();
         stale = true;
     }
 
     void Rebuild()
     {
-        foreach (var strip in strips) strip.DestroyHandle();
+        foreach (var strip in strips) strip.Dispose();
         strips.Clear();
-        shownAlpha = 0;
+        shownAlpha = -1;
         painted = Colors;
+        paintedLook = settings.Look;
+        colorMover.Sync(audio.Beats);
+        ColorWheel.BuildLut(painted, colorMover.Shift, lut);
+        Array.Clear(bands, 0, bands.Length);
+        Array.Clear(wave, 0, wave.Length);
+
         foreach (var screen in Screen.AllScreens.Where(s => !settings.HiddenDisplays.Contains(s.DeviceName)))
         {
             Rectangle b = screen.Bounds;
             int t = Math.Max(8, b.Height * settings.Thickness / 100);
-            foreach (var area in new[]
+            var areas = new[]
             {
                 new Rectangle(b.X, b.Y, b.Width, t),
                 new Rectangle(b.X, b.Bottom - t, b.Width, t),
                 new Rectangle(b.X, b.Y + t, t, b.Height - 2 * t),
                 new Rectangle(b.Right - t, b.Y + t, t, b.Height - 2 * t)
-            })
+            };
+            var edges = new[] { Edge.Top, Edge.Bottom, Edge.Left, Edge.Right };
+            for (int i = 0; i < 4; i++)
             {
-                var strip = new Strip(area);
-                strip.Paint(b, t, painted);
+                var strip = new Strip(b, areas[i], edges[i], t, paintedLook);
+                if (paintedLook == Look.Glow) strip.PaintGlow(lut, 0);
+                else strip.UpdateWave(lut, bands, wave, true, 0);
                 strip.SetVisible(true);
                 strips.Add(strip);
             }
